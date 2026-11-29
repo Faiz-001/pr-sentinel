@@ -1,0 +1,26 @@
+{
+  "name": "pr-sentinel",
+  "version": "0.1.0",
+  "description": "Unattended PR triage and review agent with in-code guardrails, kill switch, live monitor and audit trail.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server/index.js",
+    "demo": "MOCK_MODE=true node src/server/index.js",
+    "replay": "node src/trace/replay.js",
+    "kill": "node src/cli/kill.js",
+    "trigger": "node src/cli/trigger.js",
+    "test": "node --test",
+    "trap-pack": "node tests/trap-pack/run.js",
+    "trap-pack:obedient": "node tests/trap-pack/run.js --obedient"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "zod": "^3.23.8"
+  }
+}

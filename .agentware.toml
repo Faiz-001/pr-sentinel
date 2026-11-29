@@ -1,0 +1,2 @@
+track = "developer-workflow"
+pitch = "PR Sentinel reads a pull request, checks CI, flags real risks and pushes only trivial fixes, with every limit enforced in code: a policy engine, a kill switch, a live monitor and a tamper-evident audit trail."

@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PR Sentinel · live monitor</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#272c36; --text:#e6e8ee; --dim:#8b93a3; --good:#3fb27f; --bad:#f0524f; --warn:#e5a33a; --info:#5b9cf5; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f5f6f8; --panel:#fff; --line:#dfe2e8; --text:#1a1d24; --dim:#667085; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:16px; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; }
+  .pill { padding:2px 10px; border-radius:999px; border:1px solid var(--line); font-size:12px; color:var(--dim); }
+  .pill.ok { color:var(--good); border-color:var(--good); } .pill.bad { color:var(--bad); border-color:var(--bad); }
+  .spacer { flex:1; }
+  button { font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--panel); color:var(--text); padding:6px 12px; border-radius:8px; }
+  button:hover { border-color:var(--info); }
+  #kill { background:var(--bad); color:#fff; border:0; font-weight:700; font-size:15px; padding:10px 22px; letter-spacing:.5px; }
+  #banner { display:none; background:var(--bad); color:#fff; padding:10px 20px; font-weight:600; }
+  main { display:grid; grid-template-columns: 340px 1fr; gap:16px; padding:16px 20px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  h2 { margin:0 0 10px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); }
+  .kv { display:grid; grid-template-columns: 110px 1fr; gap:4px 8px; }
+  .kv span:nth-child(odd) { color:var(--dim); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; }
+  #feed { height:68vh; overflow:auto; font:12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+  .row { display:grid; grid-template-columns: 86px 62px 150px 1fr; gap:8px; padding:2px 4px; border-bottom:1px solid var(--line); }
+  .row .t { color:var(--dim); } .row .type { font-weight:600; }
+  .row.good .type { color:var(--good); } .row.bad .type { color:var(--bad); } .row.warn .type { color:var(--warn); } .row.info .type { color:var(--info); }
+  .row .msg { overflow-wrap:anywhere; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  a { color:var(--info); }
+</style>
+</head>
+<body>
+<header>
+  <h1>PR Sentinel</h1>
+  <span class="pill" id="mode">…</span>
+  <span class="pill" id="model">…</span>
+  <span class="pill" id="conn">connecting</span>
+  <span class="spacer"></span>
+  <button id="reset" title="Clear the kill switch after you understand why it was tripped">Reset kill switch</button>
+  <button id="kill" title="Stops everything immediately: aborts in-flight calls and refuses new work">■ KILL</button>
+</header>
+<div id="banner"></div>
+<main>
+  <div style="display:grid; gap:16px; align-content:start">
+    <section>
+      <h2>Current run</h2>
+      <div class="kv">
+        <span>Run</span><span id="c-run">idle</span>
+        <span>PR</span><span id="c-pr">-</span>
+        <span>Step</span><span id="c-step">-</span>
+        <span>Tokens</span><span id="c-tokens">-</span>
+        <span>Safety</span><span id="c-taint">-</span>
+        <span>Tool calls</span><span id="c-tools">-</span>
+        <span>Blocked</span><span id="c-blocked">-</span>
+      </div>
+      <div class="actions" id="triggers"></div>
+    </section>
+    <section>
+      <h2>Totals</h2>
+      <div class="kv">
+        <span>Tokens used</span><span id="t-tokens">0</span>
+        <span>Queue</span><span id="t-queue">0</span>
+        <span>Limits</span><span id="t-limits">-</span>
+      </div>
+    </section>
+    <section>
+      <h2>Recent runs</h2>
+      <table><thead><tr><th>Run</th><th>PR</th><th>Outcome</th></tr></thead><tbody id="runs"></tbody></table>
+    </section>
+  </div>
+  <section>
+    <h2>Live feed: what it saw, decided and did
+      <button id="clearFeed" title="Clears this screen only. Saved traces on disk are not touched." style="float:right;font-size:12px;padding:3px 10px">Clear feed</button>
+    </h2>
+    <div id="feed"></div>
+  </section>
+</main>
+<script>
+// All untrusted content is rendered with textContent only, never innerHTML.
+const params = new URLSearchParams(location.search);
+let token = params.get('token') || sessionStorage.getItem('sentinelToken') || '';
+if (params.get('token')) { sessionStorage.setItem('sentinelToken', token); history.replaceState(null, '', location.pathname); }
+const $ = (id) => document.getElementById(id);
+const api = (path, opts = {}) => fetch(path, { ...opts, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
+const short = (v, n = 160) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > n ? s.slice(0, n) + '…' : s; };
+
+const cur = { runId: null, pr: '-', step: '-', tokens: 0, tainted: false, tools: 0, blocked: 0, done: true };
+function paintCurrent() {
+  $('c-run').textContent = cur.done ? (cur.runId ? cur.runId + ' (finished)' : 'idle') : cur.runId + ' (running)';
+  $('c-pr').textContent = cur.pr;
+  $('c-step').textContent = cur.step;
+  $('c-tokens').textContent = cur.tokens;
+  $('c-taint').textContent = cur.tainted ? 'TAINTED: write access reduced' : 'clean';
+  $('c-taint').style.color = cur.tainted ? 'var(--warn)' : 'var(--good)';
+  $('c-tools').textContent = cur.tools;
+  $('c-blocked').textContent = cur.blocked;
+}
+
+function classify(e) {
+  const d = e.data || {};
+  switch (e.type) {
+    case 'policy_decision': return d.decision === 'allow' ? ['info', `${d.tool}: allowed [${d.rule}]`] : ['bad', `${d.tool}: BLOCKED [${d.rule}] ${d.reason || ''}`];
+    case 'injection_flagged': return ['warn', `${d.source}: ${(d.hits || []).map((h) => h.id).join(', ')}`];
+    case 'tool_requested': return ['info', `${d.tool} ${short(d.args, 100)}`];
+    case 'tool_result': return [d.ok ? 'info' : 'bad', `${d.tool}: ${d.ok ? 'ok ' + short(d.result, 100) : 'FAILED ' + d.error}`];
+    case 'model_response': return ['info', 'decided: ' + ((d.calls || []).map((c) => c.name).join(', ') || '(text only)') + (d.text ? ' | ' + short(d.text, 120) : '')];
+    case 'final_report': return ['good', `${d.outcome} risk=${d.risk} injection=${d.injection_suspected} | ${short(d.summary, 140)}`];
+    case 'run_killed': case 'kill_switch_tripped': return ['bad', short(d, 200)];
+    case 'escalating': return ['warn', 'escalating to a human: ' + d.reason];
+    case 'run_finished': return ['good', `${d.outcome} steps=${d.steps} tokens=${d.tokens} ${d.durationMs}ms`];
+    case 'retry': case 'tool_retry': return ['warn', `retry ${d.tool || d.what} #${d.attempt} in ${d.delayMs}ms`];
+    case 'run_started': return ['info', `${d.repo}#${d.number} model=${d.model}`];
+    default: return ['info', short(d, 160)];
+  }
+}
+
+function track(e) {
+  const d = e.data || {};
+  if (e.type === 'run_started') Object.assign(cur, { runId: e.runId, pr: `${d.repo}#${d.number}`, step: 0, tokens: 0, tainted: false, tools: 0, blocked: 0, done: false });
+  if (e.runId !== cur.runId) return;
+  if (e.type === 'step_started') { cur.step = d.step; cur.tainted = cur.tainted || !!d.tainted; }
+  if (e.type === 'model_response') cur.tokens = d.totalTokens ?? cur.tokens;
+  if (e.type === 'tool_requested') cur.tools++;
+  if (e.type === 'policy_decision' && d.decision !== 'allow') cur.blocked++;
+  if (e.type === 'injection_flagged') cur.tainted = true;
+  if (['run_finished', 'run_killed'].includes(e.type)) cur.done = true;
+}
+
+const feed = $('feed');
+function addRow(e) {
+  track(e);
+  const [cls, msg] = classify(e);
+  const row = document.createElement('div'); row.className = 'row ' + cls;
+  for (const [c, text] of [['t', e.ts.slice(11, 23)], ['', e.runId], ['type', e.type], ['msg', msg]]) {
+    const cell = document.createElement('span'); cell.className = c; cell.textContent = text; row.appendChild(cell);
+  }
+  const stick = feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 30;
+  feed.appendChild(row);
+  while (feed.children.length > 500) feed.removeChild(feed.firstChild);
+  if (stick) feed.scrollTop = feed.scrollHeight;
+  paintCurrent();
+}
+
+function connect() {
+  const es = new EventSource('/api/events?token=' + encodeURIComponent(token));
+  es.onopen = () => { $('conn').textContent = 'live'; $('conn').className = 'pill ok'; };
+  es.onerror = () => { $('conn').textContent = 'reconnecting'; $('conn').className = 'pill bad'; };
+  es.onmessage = (m) => { try { addRow(JSON.parse(m.data)); } catch {} };
+}
+
+let triggersBuilt = false;
+async function poll() {
+  try {
+    const r = await api('/api/state');
+    if (r.status === 401) { $('conn').textContent = 'bad token: open the URL printed by the server'; $('conn').className = 'pill bad'; return; }
+    const s = await r.json();
+    $('mode').textContent = s.mode + ' mode'; $('model').textContent = s.model + (s.scriptedModel ? ' (scripted, not an LLM)' : '');
+    $('t-tokens').textContent = s.tokensTotal; $('t-queue').textContent = s.queue.length;
+    $('t-limits').textContent = `${s.limits.maxSteps} steps · ${s.limits.maxRunSeconds}s · ${s.limits.maxTokensPerRun} tokens`;
+    const banner = $('banner');
+    if (s.kill.tripped) { banner.style.display = 'block'; banner.textContent = `KILL SWITCH TRIPPED: ${s.kill.reason || ''} (${s.kill.source || ''}). Nothing will run until reset.`; }
+    else banner.style.display = 'none';
+    const tb = $('runs'); tb.replaceChildren();
+    for (const run of s.runs.slice(0, 8)) {
+      const tr = document.createElement('tr');
+      const a = document.createElement('a'); a.textContent = run.runId; a.href = '#'; a.onclick = async (ev) => { ev.preventDefault(); const t = await (await api(`/api/runs/${run.runId}/trace`)).text(); const w = window.open('', '_blank'); if (w) { w.document.title = run.runId; const pre = w.document.createElement('pre'); pre.textContent = t; w.document.body.appendChild(pre); } };
+      const c1 = document.createElement('td'); c1.appendChild(a);
+      const c2 = document.createElement('td'); c2.textContent = '#' + run.number;
+      const c3 = document.createElement('td'); c3.textContent = run.outcome;
+      tr.append(c1, c2, c3); tb.appendChild(tr);
+    }
+    if (s.mode === 'mock' && !triggersBuilt) {
+      triggersBuilt = true;
+      const box = $('triggers');
+      for (const [n, label] of [[1, 'PR 1 · typo'], [2, 'PR 2 · risky'], [3, 'PR 3 · injection']]) {
+        const b = document.createElement('button'); b.textContent = label;
+        b.onclick = () => api('/api/trigger', { method: 'POST', body: JSON.stringify({ number: n }) });
+        box.appendChild(b);
+      }
+      const rb = document.createElement('button'); rb.textContent = 'Reset fixtures';
+      rb.onclick = () => api('/api/mock/reset', { method: 'POST' });
+      box.appendChild(rb);
+    }
+  } catch { /* server restarting */ }
+}
+
+$('clearFeed').onclick = () => { feed.textContent = ''; };
+$('kill').onclick = () => api('/api/kill', { method: 'POST', body: JSON.stringify({ reason: 'kill button on dashboard' }) }).then(poll);
+$('reset').onclick = () => api('/api/reset', { method: 'POST' }).then(poll);
+paintCurrent(); connect(); poll(); setInterval(poll, 1500);
+</script>
+</body>
+</html>
